@@ -173,7 +173,11 @@ export function ScriptStep({ data, selectedSceneId, selectScene, goTo }: StepPro
     setLive({ script: '', parts: null, scenes: [] })
     try {
       await saver.flushAll()
-      const { project: full, storyboardError } = await writeDraft(project.id, notes, (event) => {
+      const {
+        project: full,
+        storyboardError,
+        continuing,
+      } = await writeDraft(project.id, notes, (event) => {
         if (event.type === 'text') setLive((now) => now && { ...now, script: now.script + event.add })
         else if (event.type === 'restart') setLive({ script: '', parts: null, scenes: [] })
         else if (event.type === 'part')
@@ -185,7 +189,15 @@ export function ScriptStep({ data, selectedSceneId, selectScene, goTo }: StepPro
       await client.cancelQueries({ queryKey: keys.project(project.id) })
       client.setQueryData(keys.project(project.id), full)
       void client.invalidateQueries({ queryKey: keys.projects })
-      if (storyboardError) {
+      if (continuing) {
+        // The scenes ran out of time: they go on in the background, from the parts already done.
+        toast.info(
+          'Script written. The scenes need more time: Gemini goes on splitting them in the background.',
+          {
+            description: 'The scenes show here once they’re done. You can close this page meanwhile.',
+          },
+        )
+      } else if (storyboardError) {
         toast.error(`Script written, but splitting it into scenes failed: ${storyboardError}`, {
           description: 'Press “Split into scenes” to try again.',
         })

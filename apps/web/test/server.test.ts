@@ -2054,6 +2054,83 @@ describe('writing a script live', () => {
     expect(done.project.scenes.map((s: { narration: string }) => s.narration)).toEqual(['An old scene.'])
   })
 
+  /** A script of three storyboard parts, 200 words each. */
+  const threeParts = () =>
+    ['one', 'two', 'three'].map((w) => `${Array.from({ length: 200 }, () => w).join(' ')}.`)
+  /** Gemini splitting the script, with which of its parts each run was handed as done before. */
+  const splitHanding = (parts: string[], handed: boolean[]) =>
+    vi.mocked(ai.splitScript).mockImplementationOnce(async (_input, _events, progress) => {
+      handed.push(...parts.map((part) => Boolean(progress?.kept?.(part))))
+      return [scene('Part 1.'), scene('Part 2.'), scene('Part 3.')]
+    })
+
+  it('goes on with the scenes in the background when they run out of time, from the parts done', async () => {
+    const id = await newProject()
+    const database = await db()
+    await database.delete(schema.tasks)
+    later.length = 0
+    // The run the queue starts next, as the app's own call: answered, and run below by hand.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 202 })),
+    )
+    const parts = threeParts()
+    vi.mocked(ai.draftScript).mockResolvedValueOnce({
+      title: 'Octopus hearts',
+      script: parts.join('\n\n'),
+      scenes: null,
+      storyboardError:
+        'Gemini ran out of time: a request may take 4½ minutes at most. Try again in a minute.',
+      storyboardCode: 'timeout',
+      storyboardDone: [{ text: parts[0], scenes: [scene('Part 1.')] }],
+    })
+    const done = (await eventsOf(await write(id))).at(-1)
+    expect(done).toMatchObject({ type: 'done', storyboardError: null, continuing: true })
+    expect(done.project.project.script).toBe(parts.join('\n\n'))
+    const queued = (await database.select().from(schema.tasks).where(eq(schema.tasks.projectId, id))).filter(
+      (t) => t.status === 'queued',
+    )
+    expect(queued.map((t) => [t.kind, t.input.storyboard?.parts.map((p) => p.text)])).toEqual([
+      ['scenes', [parts[0]]],
+    ])
+    // Its run starts once the answer is sent.
+    expect(later).toHaveLength(1)
+
+    // The run asks only for the parts not done, and saves all the scenes.
+    const handed: boolean[] = []
+    splitHanding(parts, handed)
+    await taskRunner.runNextTask('http://localhost')
+    expect(handed).toEqual([true, false, false])
+    expect((await projects.getScenes(id)).map((s) => s.narration)).toEqual(['Part 1.', 'Part 2.', 'Part 3.'])
+  })
+
+  it('keeps the parts its failed storyboard got done, so splitting again asks only for the rest', async () => {
+    const id = await newProject()
+    const parts = threeParts()
+    vi.mocked(ai.draftScript).mockResolvedValueOnce({
+      title: 'Octopus hearts',
+      script: parts.join('\n\n'),
+      scenes: null,
+      storyboardError: 'Gemini is busy right now. Try again in a minute.',
+      storyboardCode: 'busy',
+      storyboardDone: [{ text: parts[1], scenes: [scene('Part 2.')] }],
+    })
+    const done = (await eventsOf(await write(id))).at(-1)
+    expect(done.storyboardError).toBe(
+      'Gemini is busy right now. Try again in a minute. 1 of 3 parts are storyboarded and kept, and trying again goes on from there.',
+    )
+    expect(done.continuing).toBeUndefined()
+    const handed: boolean[] = []
+    splitHanding(parts, handed)
+    await eventsOf(await scenesRoute.POST(live(), ctx(id)))
+    expect(handed).toEqual([false, true, false])
+    expect((await projects.getScenes(id)).map((s) => s.narration)).toEqual(['Part 1.', 'Part 2.', 'Part 3.'])
+    // Done: splitting again starts from nothing.
+    splitHanding(parts, handed)
+    await eventsOf(await scenesRoute.POST(live(), ctx(id)))
+    expect(handed.slice(3)).toEqual([false, false, false])
+  })
+
   it('says so when the script can’t be written', async () => {
     const id = await newProject()
     vi.mocked(ai.draftScript).mockRejectedValueOnce(

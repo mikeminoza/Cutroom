@@ -10,12 +10,15 @@ import {
 } from '../src/second-chance'
 
 const generateContent = vi.hoisted(() => vi.fn())
-vi.mock('@google/genai', () => ({
-  GoogleGenAI: class {
-    models = { generateContent }
-  },
-  createPartFromUri: () => ({}),
-}))
+vi.mock('@google/genai', async () => {
+  const { inOneChunk } = await import('./one-chunk')
+  return {
+    GoogleGenAI: class {
+      models = { generateContent, generateContentStream: inOneChunk(generateContent) }
+    },
+    createPartFromUri: () => ({}),
+  }
+})
 
 // The YouTube API, as the SDK calls it.
 const yt = vi.hoisted(() => ({ videos: { list: vi.fn(), update: vi.fn() } }))

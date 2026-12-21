@@ -3,12 +3,15 @@ import { findPassage, type PostCheckInput, postChecks } from '../src/review'
 import { EMPTY_POST } from '../src/types'
 
 const generateContent = vi.hoisted(() => vi.fn())
-vi.mock('@google/genai', () => ({
-  GoogleGenAI: class {
-    models = { generateContent }
-  },
-  createPartFromUri: () => ({}),
-}))
+vi.mock('@google/genai', async () => {
+  const { inOneChunk } = await import('./one-chunk')
+  return {
+    GoogleGenAI: class {
+      models = { generateContent, generateContentStream: inOneChunk(generateContent) }
+    },
+    createPartFromUri: () => ({}),
+  }
+})
 
 beforeEach(() => {
   process.env.GEMINI_API_KEY = 'test-key'

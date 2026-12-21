@@ -158,18 +158,34 @@ function requestDeadline(): number | undefined {
 }
 
 /**
- * How long one try may run before it is given up and asked again. Without a limit, a request that
- * stalls waits out the whole budget (on the worker, forever). Generous, because a try cut short
- * starts over and counts against the free tier's requests per day.
+ * How long one try may wait for Gemini's answer to begin (it thinks first) before it is given up
+ * and asked again. Without a limit, a request that stalls waits out the whole budget (on the
+ * worker, forever). Generous, because a try cut short starts over and counts against the free
+ * tier's requests per day. A streamed answer then has as long as it keeps coming (STALL_MS).
  */
 export const ATTEMPT_MS = {
-  /** Structured answers with little thinking, or longer for a long answer (see generateJson). */
+  /** Structured answers with little thinking. */
   quick: 90_000,
-  /** Pictures and speech. */
+  /** Pictures and speech, which come in one piece: the whole answer within this time. */
   media: 120_000,
   /** Answers the model thinks through in full: the script doctor and transcription. */
   thorough: 240_000,
 } as const
+
+/**
+ * How long a streamed answer may go without a new piece before the try is given up as stuck.
+ * Gemini sends pieces every second or so while it writes, so a minute of nothing means stuck. An
+ * answer that keeps coming is never cut off, however long it is: on the free tier, Gemini can
+ * write slowly, and a try cut off mid-answer has used up a request and its tokens for nothing.
+ */
+export const STALL_MS = 60_000
+
+/**
+ * Tries after one that used the free tier's quota without an answer (stuck, or cut off at its
+ * length limit): one, as a new request usually goes through. More would spend the day's requests
+ * on a model that isn't answering right now.
+ */
+const COSTLY_RETRIES = 1
 
 /** Length limit for a structured answer of modest size, in tokens. */
 const ANSWER_TOKENS = 8192
@@ -179,8 +195,6 @@ const THINKING_ROOM = 8192
 const MAX_OUTPUT_TOKENS = 65_536
 /** Tokens to allow per word of text, enough for languages that take several tokens a word. */
 const TOKENS_PER_WORD = 4
-/** Tokens a second Gemini writes at a normal pace, so a long answer gets the time to finish. */
-const TOKENS_PER_SECOND = 200
 
 const RAN_TOO_LONG =
   "Gemini's answer ran past its length limit, which usually means it got stuck repeating itself. Try again."
@@ -304,17 +318,21 @@ function logCall(
 
 /**
  * Runs a Gemini request, asking again after temporary failures. `run` gets the signal to pass
- * to the SDK: it aborts when the caller does, at the deadline, or when the try has run for
- * `attemptMs`, which counts as a temporary failure. `stats` gets the tries and the waits.
+ * to the SDK: it aborts when the caller does, at the deadline, or when the try is stuck, which
+ * counts as a temporary failure. Stuck is no answer within `attemptMs`; a streamed answer calls
+ * `progress` with each piece, and is stuck only once STALL_MS go by without one. After a try that
+ * used quota for nothing (stuck, or cut off at its length limit), only COSTLY_RETRIES more.
+ * `stats` gets the tries and the waits.
  */
 async function withRetry<T>(
-  run: (signal?: AbortSignal) => Promise<T>,
+  run: (signal: AbortSignal, progress: () => void) => Promise<T>,
   signal?: AbortSignal,
   deadline?: number,
   attemptMs: number = ATTEMPT_MS.quick,
   stats: CallStats = { tries: 0, waitedMs: 0 },
 ): Promise<T> {
   let lastError: unknown
+  let costly = 0
   for (let attempt = 0; attempt < 4; attempt++) {
     signal?.throwIfAborted()
     stats.tries = attempt + 1
@@ -322,10 +340,15 @@ async function withRetry<T>(
     const atDeadline = deadline ? AbortSignal.timeout(Math.max(1000, deadline - Date.now())) : undefined
     // A timer rather than AbortSignal.timeout, so tests can fake the clock.
     const tooLong = new AbortController()
-    const timer = setTimeout(() => tooLong.abort(new Error('This try took too long.')), attemptMs)
+    const stuck = () => tooLong.abort(new Error('This try stopped getting an answer.'))
+    let timer = setTimeout(stuck, attemptMs)
+    const progress = () => {
+      clearTimeout(timer)
+      timer = setTimeout(stuck, STALL_MS)
+    }
     const live = [signal, atDeadline, tooLong.signal].filter((s): s is AbortSignal => s !== undefined)
     try {
-      return await run(AbortSignal.any(live))
+      return await run(AbortSignal.any(live), progress)
     } catch (error) {
       // Stopped by the caller: not a failure to retry or explain.
       if (signal?.aborted) throw error
@@ -365,6 +388,9 @@ async function withRetry<T>(
               : /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|network/i.test(message)
         if (!retryable) break
       }
+      // Stuck, or cut off at the length limit: that try counted against the free tier anyway.
+      const usedQuota = tooLong.signal.aborted || (error instanceof AiError && error.code === 'too_long')
+      if (usedQuota && ++costly > COSTLY_RETRIES) break
       if (attempt === 3) break
       // After a rate limit, as long as Google asks: any sooner, the quota is still used up.
       const wait = Math.max(1500 * 2 ** attempt, asked ?? 0) + Math.random() * 500
@@ -514,45 +540,122 @@ function readAnswer<T>(text: string, finish: string | undefined, parser: z.ZodTy
   return parsed.data
 }
 
+/**
+ * Until when the main model's free daily limit is used up, as far as this server knows (0: it
+ * isn't). Until then, its calls go to the Flash-Lite model (see onModel).
+ */
+let mainModelOutUntil = 0
+
+/**
+ * The next midnight in California, when Gemini's free daily limits reset. On the two days a year
+ * the clocks change it's an hour off, which costs at most one refused request.
+ */
+function nextPacificMidnight(now = Date.now()): number {
+  const clock = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    hourCycle: 'h23',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+  }).formatToParts(now)
+  const part = (type: string) => Number(clock.find((p) => p.type === type)?.value ?? 0)
+  const sinceMidnight = ((part('hour') * 60 + part('minute')) * 60 + part('second')) * 1000 + (now % 1000)
+  return now - sinceMidnight + 24 * 60 * 60_000
+}
+
+const BOTH_USED_UP =
+  "Gemini's free daily limits are used up, for the main model and for Flash-Lite. They reset at midnight Pacific time."
+
+const isDailyLimit = (error: unknown) => error instanceof AiError && error.code === 'daily_limit'
+
+/**
+ * Runs a Gemini call (`call`, given the model to use) on the main model, or on Flash-Lite for a
+ * simple job (`lite`). Once the main model's free daily limit is used up, the call is made again
+ * with Flash-Lite, which has a daily limit of its own, and so is every call after it until the
+ * limit resets at midnight Pacific time: the work gets done, written a little less well, instead
+ * of failing until then. Each model's calls are timed under its own name (Settings → AI speed).
+ */
+async function onModel<T>(lite: boolean | undefined, call: (model: string) => Promise<T>): Promise<T> {
+  const main = geminiModel()
+  const fallback = geminiLiteModel()
+  if (lite) return call(fallback)
+  if (main === fallback) return call(main)
+  if (mainModelOutUntil && Date.now() < mainModelOutUntil) return onFallback(fallback, call)
+  try {
+    return await call(main)
+  } catch (error) {
+    if (!isDailyLimit(error)) throw error
+    mainModelOutUntil = nextPacificMidnight()
+    console.warn(
+      `AI: the free daily limit of ${main} is used up: ${fallback} does its work until midnight Pacific time.`,
+    )
+    return onFallback(fallback, call)
+  }
+}
+
+/** `call` on the fallback model. With its daily limit used up too, it says both are. */
+async function onFallback<T>(fallback: string, call: (model: string) => Promise<T>): Promise<T> {
+  try {
+    return await call(fallback)
+  } catch (error) {
+    if (isDailyLimit(error)) throw new AiError(BOTH_USED_UP, 'daily_limit')
+    throw error
+  }
+}
+
+/** How generateJson asks for its answer. */
+interface JsonCall {
+  /** What the call is for, in the timing log ("script", "storyboard part 2"). */
+  task: string
+  /** 'default' leaves thinking to the model, for tasks where accuracy beats speed. */
+  thinking?: 'quick' | 'default'
+  /** Tokens the answer may need, when it can be longer than ANSWER_TOKENS. */
+  maxTokens?: number
+  /** A simple job, for the Flash-Lite model (geminiLiteModel). */
+  lite?: boolean
+  /** Stops the call (and its retries) when it aborts. */
+  signal?: AbortSignal
+  /** When the work this call is part of has to be done by (a request's own budget otherwise). */
+  deadline?: number
+  /**
+   * Hears the answer while Gemini writes it, its partials as parsePartialJson reads the text so
+   * far (see shaped). The same request, streamed: the same tries, limits and checks, and the same
+   * answer at the end.
+   */
+  events?: AnswerEvents<unknown>
+}
+
+/** A structured answer, read with `parser`, from the model onModel picks. */
 async function generateJson<T>(
   contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
   jsonSchema: Record<string, unknown>,
   parser: z.ZodType<T>,
   system: string,
-  options: {
-    /** What the call is for, in the timing log ("script", "storyboard part 2"). */
-    task: string
-    /** 'default' leaves thinking to the model, for tasks where accuracy beats speed. */
-    thinking?: 'quick' | 'default'
-    /** Tokens the answer may need, when it can be longer than ANSWER_TOKENS. */
-    maxTokens?: number
-    /** A simple job, for the Flash-Lite model (geminiLiteModel). */
-    lite?: boolean
-    /** Stops the call (and its retries) when it aborts. */
-    signal?: AbortSignal
-    /** When the work this call is part of has to be done by (a request's own budget otherwise). */
-    deadline?: number
-    /**
-     * Hears the answer while Gemini writes it, its partials as parsePartialJson reads the text so
-     * far (see shaped). The same request, streamed: the same tries, limits and checks, and the same
-     * answer at the end.
-     */
-    events?: AnswerEvents<unknown>
-  },
+  options: JsonCall,
+): Promise<T> {
+  return onModel(options.lite, (model) =>
+    generateJsonWith(model, contents, jsonSchema, parser, system, options),
+  )
+}
+
+async function generateJsonWith<T>(
+  model: string,
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
+  jsonSchema: Record<string, unknown>,
+  parser: z.ZodType<T>,
+  system: string,
+  options: JsonCall,
 ): Promise<T> {
   const ai = client()
-  const model = options.lite ? geminiLiteModel() : geminiModel()
   const thorough = options.thinking === 'default'
   // A length limit ends a looping answer early. Not for answers the model thinks through in full:
   // their thinking may count against it, and can run to tens of thousands of tokens.
   const maxOutputTokens = thorough
     ? undefined
     : Math.min(MAX_OUTPUT_TOKENS, (options.maxTokens ?? ANSWER_TOKENS) + THINKING_ROOM)
-  // Time to write the whole length limit at a normal pace: a looping answer reaches the limit
-  // first, a long one has time to finish, and only a stalled one runs out of time.
-  const attemptMs = maxOutputTokens
-    ? Math.max(ATTEMPT_MS.quick, (maxOutputTokens / TOKENS_PER_SECOND) * 1000)
-    : ATTEMPT_MS.thorough
+  // Time for the answer to begin: the model thinks first, longer when it thinks in full. Then the
+  // answer has as long as it keeps coming (STALL_MS), so a long one on a slow day can finish.
+  const attemptMs = thorough ? ATTEMPT_MS.thorough : ATTEMPT_MS.quick
   const deadline = options.deadline ?? requestDeadline()
   const { events } = options
   const thinking = thorough ? undefined : quickThinking(model)
@@ -564,7 +667,7 @@ async function generateJson<T>(
   let usage: Usage | undefined
   try {
     const result = await withRetry(
-      async (signal) => {
+      async (signal, progress) => {
         const request = {
           model,
           contents,
@@ -579,23 +682,21 @@ async function generateJson<T>(
             abortSignal: signal,
           },
         }
-        if (!events) {
-          const response = await ai.models.generateContent(request)
-          usage = response.usageMetadata
-          return readAnswer(response.text ?? '', response.candidates?.[0]?.finishReason, parser)
-        }
         // Another try writes the answer from the start: what was handed over of the last one goes.
-        if (stats.tries > 1) events.onRestart?.()
+        if (stats.tries > 1) events?.onRestart?.()
         stats.firstWordsMs = undefined
+        // Always streamed, shown or not: the pieces tell an answer still being written (given all
+        // the time it needs) from a stuck one (asked again).
         const stream = await ai.models.generateContentStream(request)
         let text = ''
         let thoughts = ''
         let headline = ''
         let finish: string | undefined
         for await (const chunk of stream) {
+          progress()
           if (chunk.usageMetadata) usage = chunk.usageMetadata
           finish = chunk.candidates?.[0]?.finishReason ?? finish
-          if (events.onThought) {
+          if (events?.onThought) {
             for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
               if (part.thought && part.text) thoughts += part.text
             }
@@ -610,7 +711,7 @@ async function generateJson<T>(
           if (!add) continue
           stats.firstWordsMs ??= Date.now() - started
           text += add
-          events.onPartial?.(parsePartialJson(text))
+          if (events?.onPartial) events.onPartial(parsePartialJson(text))
         }
         return readAnswer(text, finish, parser)
       },
@@ -728,6 +829,10 @@ export interface Draft {
   /** Null when the storyboard failed: the script is good all the same. */
   scenes: SceneDraft[] | null
   storyboardError: string | null
+  /** When the storyboard failed: its AiError's code ('timeout' when it ran out of time). */
+  storyboardCode?: AiError['code'] | 'failed' | null
+  /** When the storyboard failed: the parts it got done all the same, to go on from. */
+  storyboardDone?: StoryboardPart[]
 }
 
 /**
@@ -742,92 +847,104 @@ export async function draftScript(
   events: DraftEvents = {},
 ): Promise<Draft> {
   const ai = client()
-  const model = geminiModel()
   // One budget for the script and its storyboard together: they run in one request.
   const deadline = requestDeadline()
   const maxOutputTokens = Math.min(
     MAX_OUTPUT_TOKENS,
     scriptWords(brief) * TOKENS_PER_WORD + 1000 + THINKING_ROOM,
   )
-  const attemptMs = Math.max(ATTEMPT_MS.quick, (maxOutputTokens / TOKENS_PER_SECOND) * 1000)
   const contents = [
     ...scriptPrompt(brief),
     'Put the video title alone on the first line (no quotes, no "Title:"), then a blank line, then the script.',
   ].join('\n')
   /** The storyboard of the script being written now: a retry starts the script, and it, over. */
   const latest: { storyboard: Storyboard | null } = { storyboard: null }
-  const started = Date.now()
-  const stats: CallStats = { tries: 0, waitedMs: 0 }
-  let usage: Usage | undefined
-  let written: { title: string; script: string; storyboard: Storyboard }
-  try {
-    written = await withRetry(
-      async (signal) => {
-        if (latest.storyboard) {
-          latest.storyboard.cancel()
-          events.onRestart?.()
-        }
-        const current = storyboardAsWritten(board, deadline, events.onPart, events.onScenes)
-        latest.storyboard = current
-        stats.firstWordsMs = undefined
-        const stream = await ai.models.generateContentStream({
-          model,
-          contents,
-          config: {
-            systemInstruction: SCRIPT_SYSTEM,
-            thinkingConfig: quickThinking(model),
-            maxOutputTokens,
-            abortSignal: signal,
-          },
-        })
-        let text = ''
-        let finish: string | undefined
-        let titled = false
-        let sent = 0
-        /** Paragraphs handed to the storyboard so far. */
-        let fed = 0
-        for await (const chunk of stream) {
-          if (chunk.text) stats.firstWordsMs ??= Date.now() - started
-          text += chunk.text ?? ''
-          finish = chunk.candidates?.[0]?.finishReason ?? finish
-          if (chunk.usageMetadata) usage = chunk.usageMetadata
-          const sofar = titleAndScript(text)
-          if (!sofar) continue
-          if (!titled) {
-            titled = true
-            if (sofar.title) events.onTitle?.(sofar.title)
+  // The main model, or Flash-Lite once its free daily limit is used up (onModel).
+  const written = await onModel(false, async (model) => {
+    const started = Date.now()
+    const stats: CallStats = { tries: 0, waitedMs: 0 }
+    let usage: Usage | undefined
+    try {
+      const result = await withRetry(
+        async (signal, progress) => {
+          if (latest.storyboard) {
+            latest.storyboard.cancel()
+            events.onRestart?.()
           }
-          if (sofar.script.length > sent) {
-            events.onText?.(sofar.script.slice(sent))
-            sent = sofar.script.length
+          const current = storyboardAsWritten(board, deadline, events.onPart, events.onScenes)
+          latest.storyboard = current
+          stats.firstWordsMs = undefined
+          const stream = await ai.models.generateContentStream({
+            model,
+            contents,
+            config: {
+              systemInstruction: SCRIPT_SYSTEM,
+              thinkingConfig: quickThinking(model),
+              maxOutputTokens,
+              abortSignal: signal,
+            },
+          })
+          let text = ''
+          let finish: string | undefined
+          let titled = false
+          let sent = 0
+          /** Paragraphs handed to the storyboard so far. */
+          let fed = 0
+          for await (const chunk of stream) {
+            progress()
+            if (chunk.text) stats.firstWordsMs ??= Date.now() - started
+            text += chunk.text ?? ''
+            finish = chunk.candidates?.[0]?.finishReason ?? finish
+            if (chunk.usageMetadata) usage = chunk.usageMetadata
+            const sofar = titleAndScript(text)
+            if (!sofar) continue
+            if (!titled) {
+              titled = true
+              if (sofar.title) events.onTitle?.(sofar.title)
+            }
+            if (sofar.script.length > sent) {
+              events.onText?.(sofar.script.slice(sent))
+              sent = sofar.script.length
+            }
+            // Every paragraph but the last is finished; the last may still be growing.
+            const paragraphs = sofar.script.split(/\n\s*\n/)
+            for (; fed < paragraphs.length - 1; fed++) current.add(paragraphs[fed])
           }
-          // Every paragraph but the last is finished; the last may still be growing.
-          const paragraphs = sofar.script.split(/\n\s*\n/)
-          for (; fed < paragraphs.length - 1; fed++) current.add(paragraphs[fed])
-        }
-        // Cut off at the length limit: unfinished, and most likely looping.
-        if (finish === 'MAX_TOKENS') throw new AiError(RAN_TOO_LONG, 'too_long')
-        const whole = titleAndScript(text) ?? { title: '', script: text }
-        const script = whole.script.trim()
-        if (script.length < 20) throw new AiError('Gemini returned an empty script. Try again.', 'bad_output')
-        if (whole.script.length > sent) events.onText?.(whole.script.slice(sent))
-        const paragraphs = whole.script.split(/\n\s*\n/)
-        for (; fed < paragraphs.length; fed++) current.add(paragraphs[fed])
-        return { title: whole.title, script, storyboard: current }
-      },
-      undefined,
-      deadline,
-      attemptMs,
-      stats,
-    )
-    logCall('script (live)', model, started, stats, usage)
-  } catch (error) {
-    latest.storyboard?.cancel()
-    logCall('script (live)', model, started, stats, usage, error)
-    throw error
+          // Cut off at the length limit: unfinished, and most likely looping.
+          if (finish === 'MAX_TOKENS') throw new AiError(RAN_TOO_LONG, 'too_long')
+          const whole = titleAndScript(text) ?? { title: '', script: text }
+          const script = whole.script.trim()
+          if (script.length < 20)
+            throw new AiError('Gemini returned an empty script. Try again.', 'bad_output')
+          if (whole.script.length > sent) events.onText?.(whole.script.slice(sent))
+          const paragraphs = whole.script.split(/\n\s*\n/)
+          for (; fed < paragraphs.length; fed++) current.add(paragraphs[fed])
+          return { title: whole.title, script, storyboard: current }
+        },
+        undefined,
+        deadline,
+        ATTEMPT_MS.quick,
+        stats,
+      )
+      logCall('script (live)', model, started, stats, usage)
+      return result
+    } catch (error) {
+      latest.storyboard?.cancel()
+      // A try on another model (onModel) starts from nothing: there's nothing of this one to take back.
+      latest.storyboard = null
+      logCall('script (live)', model, started, stats, usage, error)
+      throw error
+    }
+  })
+  const storyboard = await written.storyboard.finish()
+  return {
+    title: written.title,
+    script: written.script,
+    scenes: storyboard.scenes,
+    storyboardError: storyboard.error,
+    storyboardCode: storyboard.code,
+    storyboardDone: storyboard.done,
   }
-  const { scenes, error } = await written.storyboard.finish()
-  return { title: written.title, script: written.script, scenes, storyboardError: error }
 }
 
 // ---------------------------------------------------------------------------
@@ -966,28 +1083,34 @@ function scenesInOrder(onScenes: ((scenes: SceneDraft[]) => void) | undefined) {
 /**
  * Runs `run` for each of `count` parts, `atOnce` at a time, in order. Once one fails, no other part
  * starts and the ones running are stopped (their signal aborts), so the request answers with that
- * failure at once instead of spending the free quota on parts it would throw away.
+ * failure at once instead of spending the free quota on parts it would throw away. With
+ * `keepRunning`, for work that keeps the parts it gets done, the ones running finish instead:
+ * their requests are spent already, and what they write saves asking again. Throws the first
+ * failure once nothing runs.
  */
 async function inParts(
   count: number,
   atOnce: number,
   run: (index: number, signal: AbortSignal) => Promise<void>,
+  { keepRunning = false } = {},
 ): Promise<void> {
   const stop = new AbortController()
+  let failure: { error: unknown } | undefined
   let next = 0
   await Promise.all(
     Array.from({ length: Math.min(atOnce, count) }, async () => {
-      while (next < count && !stop.signal.aborted) {
+      while (next < count && !failure) {
         const index = next++
         try {
           await run(index, stop.signal)
         } catch (error) {
-          if (!stop.signal.aborted) stop.abort(error)
-          throw error
+          failure ??= { error }
+          if (!keepRunning && !stop.signal.aborted) stop.abort(error)
         }
       }
     }),
   )
+  if (failure) throw failure.error
 }
 
 /** A storyboard that stopped before the end: the parts it got done, to keep when it's tried again. */
@@ -1023,27 +1146,51 @@ export async function splitScript(
     order.done(i, kept)
     progress.onPart?.(part, kept)
   }
-  await inParts(todo.length, STORYBOARD_AT_ONCE, async (n, signal) => {
-    const i = todo[n]
-    results[i] = await storyboardPart(
-      input,
-      parts[i],
-      { number: i + 1, total: parts.length, last: i === parts.length - 1 },
-      { signal, events: order.events(i) },
-    )
-    order.done(i, results[i])
-    progress.onPart?.(parts[i], results[i])
-  })
+  // Parts running when another fails finish all the same, and are kept (progress.onPart).
+  await inParts(
+    todo.length,
+    STORYBOARD_AT_ONCE,
+    async (n, signal) => {
+      const i = todo[n]
+      results[i] = await storyboardPart(
+        input,
+        parts[i],
+        { number: i + 1, total: parts.length, last: i === parts.length - 1 },
+        { signal, events: order.events(i) },
+      )
+      order.done(i, results[i])
+      progress.onPart?.(parts[i], results[i])
+    },
+    { keepRunning: true },
+  )
   return results.flat()
 }
 
 type Storyboard = ReturnType<typeof storyboardAsWritten>
 
+/** A part of a script with its storyboard scenes, kept to go on from when the storyboard stopped. */
+export interface StoryboardPart {
+  text: string
+  scenes: SceneDraft[]
+}
+
+/** How a storyboard written alongside its script went (see storyboardAsWritten). */
+interface StoryboardOutcome {
+  /** All the scenes, in script order; null when a part failed. */
+  scenes: SceneDraft[] | null
+  /** Why a part failed, and its AiError's code ('timeout': out of time), or null. */
+  error: string | null
+  code: AiError['code'] | 'failed' | null
+  /** When a part failed: the parts done all the same, in script order. */
+  done: StoryboardPart[]
+}
+
 /**
  * Storyboards a script while it's being written: `add` its paragraphs as they're finished, and each
  * part goes to Gemini as soon as it's complete, STORYBOARD_AT_ONCE at a time. `finish` hands over
- * the last part and waits for all the scenes (or the first problem); `cancel` drops it all, for a
- * script that starts over.
+ * the last part and waits for all the scenes. Once a part fails, no part starts after it, but the
+ * ones running finish: their requests are spent, and they're kept to go on from (`done`).
+ * `cancel` drops it all, for a script that starts over.
  */
 function storyboardAsWritten(
   board: StoryboardInput,
@@ -1052,8 +1199,10 @@ function storyboardAsWritten(
   onScenes?: (scenes: SceneDraft[]) => void,
 ) {
   const stop = new AbortController()
-  const results: Promise<SceneDraft[]>[] = []
+  /** Each part's text and its scenes: null when it failed, or never started after one did. */
+  const results: { text: string; scenes: Promise<SceneDraft[] | null> }[] = []
   const waiting: (() => void)[] = []
+  let failure: { error: unknown } | undefined
   // Not after the script started over: a new storyboard has taken over.
   const order = scenesInOrder(
     onScenes &&
@@ -1068,14 +1217,26 @@ function storyboardAsWritten(
     const index = results.length
     const place = { number: index + 1, total: last ? index + 1 : null, last }
     const events = order.events(index)
-    const result = new Promise<SceneDraft[]>((resolve, reject) => {
+    const scenes = new Promise<SceneDraft[] | null>((resolve) => {
       const go = () => {
+        // A part failed: this one is left to go on from later, without asking Gemini now.
+        if (failure) {
+          resolve(null)
+          waiting.shift()?.()
+          return
+        }
         running++
         storyboardPart(board, part, place, { signal: stop.signal, deadline, events })
-          .then((scenes) => {
-            order.done(index, scenes)
-            resolve(scenes)
-          }, reject)
+          .then(
+            (written) => {
+              order.done(index, written)
+              resolve(written)
+            },
+            (error) => {
+              failure ??= { error }
+              resolve(null)
+            },
+          )
           .finally(() => {
             running--
             done++
@@ -1086,22 +1247,24 @@ function storyboardAsWritten(
       if (running < STORYBOARD_AT_ONCE) go()
       else waiting.push(go)
     })
-    // Read in finish; until then a failure mustn't count as unhandled.
-    result.catch(() => {})
-    results.push(result)
+    results.push({ text: part, scenes })
   }
   const cutter = partCutter(STORYBOARD_PART_WORDS, launch)
   return {
     add: (paragraph: string) => cutter.add(paragraph),
     cancel: () => stop.abort(new Error('The script started over.')),
-    async finish(): Promise<{ scenes: SceneDraft[] | null; error: string | null }> {
+    async finish(): Promise<StoryboardOutcome> {
       last = true
       cutter.end()
-      try {
-        return { scenes: (await Promise.all(results)).flat(), error: null }
-      } catch (error) {
-        stop.abort(error)
-        return { scenes: null, error: error instanceof Error ? error.message : String(error) }
+      const written = await Promise.all(results.map((part) => part.scenes))
+      if (!failure)
+        return { scenes: written.flatMap((scenes) => scenes ?? []), error: null, code: null, done: [] }
+      const { error } = failure
+      return {
+        scenes: null,
+        error: error instanceof Error ? error.message : String(error),
+        code: error instanceof AiError ? error.code : 'failed',
+        done: results.flatMap((part, i) => (written[i] ? [{ text: part.text, scenes: written[i] }] : [])),
       }
     },
   }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AnswerEvents } from '../src/ai'
+import { inOneChunk } from './one-chunk'
 
 const generateContent = vi.hoisted(() => vi.fn())
 const generateContentStream = vi.hoisted(() => vi.fn())
@@ -14,6 +15,8 @@ beforeEach(() => {
   process.env.GEMINI_API_KEY = 'test-key'
   generateContent.mockReset()
   generateContentStream.mockReset()
+  // Answers faked in one piece come as one chunk: every structured answer is streamed.
+  generateContentStream.mockImplementation(inOneChunk(generateContent))
 })
 afterEach(() => {
   delete process.env.GEMINI_API_KEY
@@ -240,6 +243,86 @@ describe('streamed answers', () => {
     const notes = reviewPackaging(packagingInput, { onPartial: () => {} })
     await vi.advanceTimersByTimeAsync(5000)
     expect(await notes).toHaveLength(3)
+    expect(generateContentStream).toHaveBeenCalledTimes(2)
+  })
+
+  /**
+   * Gemini writing `chunks` slowly, `everyMs` apart, the way the free tier can on a busy day. With
+   * `stallAfter`, it stops sending after that many chunks and never ends. Like the SDK, it stops
+   * with an error as soon as the try is given up (its abort signal).
+   */
+  function slowStream(chunks: string[], everyMs: number, stallAfter?: number) {
+    return async ({ config }: { config: { abortSignal: AbortSignal } }) =>
+      (async function* () {
+        const signal = config.abortSignal
+        const pause = (ms: number) =>
+          new Promise<void>((resolve, reject) => {
+            signal.throwIfAborted()
+            // Stalled: nothing more until the try is given up.
+            const timer = Number.isFinite(ms) ? setTimeout(resolve, ms) : undefined
+            signal.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(new Error('aborted'))
+            })
+          })
+        for (const [i, text] of chunks.entries()) {
+          await pause(i === stallAfter ? Number.POSITIVE_INFINITY : everyMs)
+          yield { text, candidates: [i === chunks.length - 1 ? { finishReason: 'STOP' } : {}] }
+        }
+      })()
+  }
+
+  it('keep waiting while Gemini is still writing, however long the whole answer takes', async () => {
+    vi.useFakeTimers()
+    const { reviewPackaging } = await import('../src/ai')
+    // Ten minutes for the whole answer, a new piece every 20 s: slow, but never stuck.
+    const pieces = piecesOf(JSON.stringify(packaging), 10)
+    generateContentStream.mockImplementation(slowStream(pieces, 600_000 / pieces.length))
+    const notes = reviewPackaging(packagingInput, { onPartial: () => {} })
+    await vi.advanceTimersByTimeAsync(610_000)
+    expect(await notes).toHaveLength(3)
+    // One request: none of the free tier's daily requests spent on tries thrown away.
+    expect(generateContentStream).toHaveBeenCalledTimes(1)
+  })
+
+  it('wait as long for answers no one is shown as it is written', async () => {
+    vi.useFakeTimers()
+    const { reviewPackaging } = await import('../src/ai')
+    const pieces = piecesOf(JSON.stringify(packaging), 10)
+    generateContentStream.mockImplementation(slowStream(pieces, 600_000 / pieces.length))
+    const notes = reviewPackaging(packagingInput)
+    await vi.advanceTimersByTimeAsync(610_000)
+    expect(await notes).toHaveLength(3)
+    expect(generateContentStream).toHaveBeenCalledTimes(1)
+  })
+
+  it('ask again when Gemini stops sending for a minute in the middle of an answer', async () => {
+    vi.useFakeTimers()
+    const { reviewPackaging } = await import('../src/ai')
+    const pieces = piecesOf(JSON.stringify(packaging))
+    generateContentStream
+      .mockImplementationOnce(slowStream(pieces, 1000, 3))
+      .mockImplementationOnce(slowStream(pieces, 10))
+    const notes = reviewPackaging(packagingInput, { onPartial: () => {} })
+    // Three pieces, a minute of nothing, and the wait before asking again.
+    await vi.advanceTimersByTimeAsync(3000 + 60_000 + 2500)
+    expect(generateContentStream).toHaveBeenCalledTimes(2)
+    expect(generateContentStream.mock.calls[0][0].config.abortSignal.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await notes).toHaveLength(3)
+  })
+
+  it('ask again only once when every answer runs past its length limit', async () => {
+    vi.useFakeTimers()
+    const { reviewPackaging } = await import('../src/ai')
+    const pieces = piecesOf(JSON.stringify(packaging))
+    generateContentStream.mockImplementation(streamOf(pieces.slice(0, 5), { finish: 'MAX_TOKENS' }))
+    const outcome = expect(reviewPackaging(packagingInput, { onPartial: () => {} })).rejects.toMatchObject({
+      code: 'too_long',
+    })
+    await vi.advanceTimersByTimeAsync(20_000)
+    await outcome
+    // Each of those answers used up its whole length limit of the free tier's tokens.
     expect(generateContentStream).toHaveBeenCalledTimes(2)
   })
 

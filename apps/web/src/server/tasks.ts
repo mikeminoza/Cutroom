@@ -9,7 +9,14 @@
 // the lease runs out: a queued task is tried once more, then given up with a plain message.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, notExists, or, sql } from 'drizzle-orm'
 import type { PictureBatchDTO, TaskDTO } from '@/lib/dto'
-import { SAME_WORK, TASK_LABEL, type TaskInput, type TaskKind, type TaskResult } from '@/lib/tasks'
+import {
+  type KeptStoryboard,
+  SAME_WORK,
+  TASK_LABEL,
+  type TaskInput,
+  type TaskKind,
+  type TaskResult,
+} from '@/lib/tasks'
 import { db, schema } from './db'
 import type { TaskRow } from './db/schema'
 import { badRequest, newId } from './http'
@@ -128,24 +135,29 @@ export function keptOn(error: unknown): TaskResult | undefined {
 }
 
 /**
- * What the newest finished task of `kind` on a project kept, when it failed (keepOnTask); null
- * when it didn't fail, or kept nothing. The run asking is itself running, so it isn't counted.
+ * The storyboard parts kept by the newest work on a project that split its script into scenes,
+ * when that work stopped part way: a split that failed (keepOnTask), or a draft whose script was
+ * written but whose scenes failed. Null when it got its scenes done, or kept nothing. The run
+ * asking is itself running, so it isn't counted.
  */
-export async function keptByLastFailure(projectId: string, kind: TaskKind): Promise<TaskResult | null> {
+export async function keptStoryboard(projectId: string): Promise<KeptStoryboard | null> {
   const database = await db()
   const [last] = await database
-    .select({ status: schema.tasks.status, result: schema.tasks.result })
+    .select({ kind: schema.tasks.kind, status: schema.tasks.status, result: schema.tasks.result })
     .from(schema.tasks)
     .where(
       and(
         eq(schema.tasks.projectId, projectId),
-        eq(schema.tasks.kind, kind),
+        inArray(schema.tasks.kind, ['scenes', 'draft', 'autopilot']),
         inArray(schema.tasks.status, ['done', 'failed', 'cancelled']),
       ),
     )
     .orderBy(desc(schema.tasks.createdAt))
     .limit(1)
-  return last?.status === 'failed' ? last.result : null
+  if (!last) return null
+  // A split keeps its parts when it fails; a draft keeps them only when its scenes failed.
+  if (last.kind === 'scenes' && last.status !== 'failed') return null
+  return last.result?.storyboard ?? null
 }
 
 /**
@@ -157,7 +169,7 @@ export async function startTracking(
   projectId: string,
   kind: TaskKind,
   input: TaskInput = {},
-): Promise<{ done(): Promise<void>; failed(error: unknown): Promise<void> }> {
+): Promise<{ done(result?: TaskResult): Promise<void>; failed(error: unknown): Promise<void> }> {
   const busy = (await activeTasks(projectId)).find((t) => clashes(kind, input, t))
   if (busy) {
     badRequest(
@@ -186,7 +198,7 @@ export async function startTracking(
     await finishTask(task, outcome).catch((error) => console.warn('[tasks] Not recorded:', error))
   }
   return {
-    done: () => end({ status: 'done' }),
+    done: (result?: TaskResult) => end({ status: 'done', result }),
     failed: (error) => end({ status: 'failed', error: messageOf(error), result: keptOn(error) }),
   }
 }

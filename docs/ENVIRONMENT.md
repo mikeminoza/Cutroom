@@ -74,7 +74,7 @@ How to get it (free):
 3. Copy the key, which starts with `AIza`.
 4. To stay on the **free tier**, don't turn on billing for that Google Cloud project. With billing on, usage is charged.
 
-The free tier has rate limits. If you hit one, the app says "Gemini free-tier limit reached. Wait a minute and try again."
+The free tier has rate limits. If you hit one, the app says "Gemini free-tier limit reached. Wait a minute and try again." When `GEMINI_MODEL`'s daily limit runs out, its work moves to `GEMINI_LITE_MODEL` until midnight Pacific time (see below).
 
 ### `GEMINI_MODEL`
 
@@ -85,6 +85,8 @@ The Gemini text model. It defaults to `gemini-3.8-flash`. Google renames models 
 The faster, lighter model for the simple jobs: picking scene effects ("Add effects with AI"), building scene pictures from Library layers, summing up viewer comments, drafting replies to them, the searches behind breakouts, translating a video's new title into its other languages when you give it a second chance, and translating the captions into subtitles when a video posts. It defaults to `gemini-3.5-flash-lite`, which is on the free tier with a quota of its own, so these jobs don't use up `GEMINI_MODEL`'s requests. The rest of what you publish (scripts, storyboards, titles, descriptions and their translations, ideas) and the checks (script doctor, hook, packaging) stay on `GEMINI_MODEL`.
 
 Set it on both services, or on neither: the worker uses it for the subtitles. On the GitHub Actions worker it's an optional repository variable. Left unset anywhere, the default is used. To send these jobs to the main model instead, set it to the same value as `GEMINI_MODEL`. If a simple job fails with "model not found", pick a current Flash-Lite model from https://ai.google.dev/gemini-api/docs/models.
+
+**Fallback when the main model's daily limit runs out.** When `GEMINI_MODEL` says its free daily limit is used up, the same request is sent to this model instead, and so is everything after it until the limit resets at midnight Pacific time. The work still gets done, though scripts and storyboards from Flash-Lite are noticeably weaker. Each server finds this out by itself, on its first refused request, and says so in its log. Every call is recorded under the model that answered it, and Settings → AI speed names it on the slowest calls. When this model's daily limit runs out too, the app says both are used up. Setting it to the same value as `GEMINI_MODEL` turns the fallback off.
 
 **Subtitles.** When a video posts, the worker adds its captions in the first two of the languages in Settings → Defaults (in the order listed there), on exactly the main captions' times. That is usually one Flash-Lite call a video (one per language on videos over about 12 minutes). YouTube charges 400 of its 10,000 free API units a day for each subtitle track, and about 1,600 for an upload, so two languages at most keep room for three videos a day. On a day you post more, turn subtitles off in Settings → Defaults. If one fails, the video still posts, with a warning.
 

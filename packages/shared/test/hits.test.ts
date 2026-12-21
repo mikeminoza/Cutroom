@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { findHits, HIT, type HitCandidate } from '../src/hits'
 
 const generateContent = vi.hoisted(() => vi.fn())
-vi.mock('@google/genai', () => ({
-  GoogleGenAI: class {
-    models = { generateContent }
-  },
-  createPartFromUri: () => ({}),
-}))
+vi.mock('@google/genai', async () => {
+  const { inOneChunk } = await import('./one-chunk')
+  return {
+    GoogleGenAI: class {
+      models = { generateContent, generateContentStream: inOneChunk(generateContent) }
+    },
+    createPartFromUri: () => ({}),
+  }
+})
 
 const now = new Date('2026-11-20T12:00:00Z')
 const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000).toISOString()

@@ -18,12 +18,15 @@ import { blackLevel, planTransitions } from '../src/transitions'
 import { hasPicture, normalizeTransition, thumbnailOf } from '../src/types'
 
 const generateContent = vi.hoisted(() => vi.fn())
-vi.mock('@google/genai', () => ({
-  GoogleGenAI: class {
-    models = { generateContent }
-  },
-  createPartFromUri: () => ({}),
-}))
+vi.mock('@google/genai', async () => {
+  const { inOneChunk } = await import('./one-chunk')
+  return {
+    GoogleGenAI: class {
+      models = { generateContent, generateContentStream: inOneChunk(generateContent) }
+    },
+    createPartFromUri: () => ({}),
+  }
+})
 
 describe('transitions', () => {
   it('reads old free-text transitions', () => {
@@ -717,7 +720,7 @@ describe('Gemini calls', () => {
           ms: expect.any(Number),
           tries: 1,
           waitedMs: 0,
-          firstWordsMs: null,
+          firstWordsMs: expect.any(Number),
           thinkingTokens: 12,
           writtenTokens: 340,
           error: null,
@@ -738,22 +741,40 @@ describe('Gemini calls', () => {
   const longScript = (count: number) =>
     Array.from({ length: count }, (_, i) => `${Array.from({ length: 200 }, () => `w${i}`).join(' ')}.`)
 
-  it("stops a storyboard's other parts as soon as one fails, instead of going on", async () => {
+  it("starts no more of a storyboard's parts once one fails, and keeps the ones already running", async () => {
     const { splitScript } = await import('../src/ai')
-    generateContent.mockImplementation(stuck)
+    // Each part's one scene, copying its words exactly, a little after the failure.
+    generateContent.mockImplementation(async ({ contents }: { contents: string }) => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      const part = /"""\n([\s\S]*?)\n"""/.exec(contents)?.[1] ?? ''
+      return {
+        text: JSON.stringify({
+          scenes: [
+            { narration: part, visual: '', imagePrompt: '', characters: [], shot: '', motion: 'zoom-in' },
+          ],
+        }),
+      }
+    })
     generateContent.mockImplementationOnce(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10))
       throw Object.assign(new Error('{"error":{"code":400}}'), { status: 400 })
     })
     const parts = longScript(7)
+    const kept: string[] = []
     await expect(
-      splitScript({ script: parts.join('\n\n'), pace: 3, artStyle: '', format: 'landscape', characters: [] }),
+      splitScript(
+        { script: parts.join('\n\n'), pace: 3, artStyle: '', format: 'landscape', characters: [] },
+        undefined,
+        { onPart: (part) => kept.push(part) },
+      ),
     ).rejects.toMatchObject({ code: 'failed' })
-    // Three at once, and none started after the failure; the two still running were stopped.
+    // Three at once, and none started after the failure. The two running were already counted
+    // against the free tier: they finish, and are kept for trying again.
     expect(generateContent).toHaveBeenCalledTimes(3)
-    for (const [request] of generateContent.mock.calls.slice(1)) {
-      expect(request.config.abortSignal.aborted).toBe(true)
+    for (const [request] of generateContent.mock.calls) {
+      expect(request.config.abortSignal.aborted).toBe(false)
     }
+    expect(kept).toEqual([parts[1], parts[2]])
   })
 
   it('keeps the storyboard parts done by an earlier try, and tells each part as it is done', async () => {
@@ -844,15 +865,16 @@ describe('Gemini calls', () => {
     }
   })
 
-  it('gives up with a clear message when every try is stuck', async () => {
+  it('gives up with a clear message when two tries in a row are stuck', async () => {
     vi.useFakeTimers()
     try {
       generateContent.mockImplementation(stuck)
       const outcome = expect(askForIdeas()).rejects.toMatchObject({ code: 'timeout' })
-      // Four tries of 90 s, and the waits between them.
-      await vi.advanceTimersByTimeAsync(4 * 90_000 + 15_000)
+      // Two tries of 90 s, and the wait between them. A stuck try may still count against the free
+      // tier's requests per day, so it isn't asked a third time.
+      await vi.advanceTimersByTimeAsync(2 * 90_000 + 5000)
       await outcome
-      expect(generateContent).toHaveBeenCalledTimes(4)
+      expect(generateContent).toHaveBeenCalledTimes(2)
     } finally {
       vi.useRealTimers()
     }
@@ -909,28 +931,6 @@ describe('Gemini calls', () => {
     expect(generateContent.mock.calls[0][0].config).not.toHaveProperty('maxOutputTokens')
   })
 
-  it('gives a long answer more time per try than a short one', async () => {
-    const { writeScript } = await import('../src/ai')
-    vi.useFakeTimers()
-    try {
-      const script = { text: JSON.stringify({ title: 'Sleep', script: 'A script that is long enough.' }) }
-      generateContent.mockImplementationOnce(answersAfter(150_000, script))
-      const written = writeScript({
-        topic: 'Sleep',
-        audience: '',
-        tone: '',
-        language: 'en',
-        format: 'landscape',
-        minutes: 60,
-      })
-      await vi.advanceTimersByTimeAsync(150_000)
-      await expect(written).resolves.toEqual({ title: 'Sleep', script: 'A script that is long enough.' })
-      expect(generateContent).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   const cutOff = { text: '{"ideas":[{"title":"Capy', candidates: [{ finishReason: 'MAX_TOKENS' }] }
 
   it('asks again when an answer runs past its length limit', async () => {
@@ -953,7 +953,8 @@ describe('Gemini calls', () => {
       const outcome = expect(askForIdeas()).rejects.toMatchObject({ code: 'too_long' })
       await vi.advanceTimersByTimeAsync(20_000)
       await outcome
-      expect(generateContent).toHaveBeenCalledTimes(4)
+      // Asked again once: each of those answers used its whole length limit of the free tier.
+      expect(generateContent).toHaveBeenCalledTimes(2)
     } finally {
       vi.useRealTimers()
     }
@@ -973,10 +974,16 @@ describe('Gemini calls', () => {
       const outcome = expect(askForIdeas()).rejects.toMatchObject({ code: 'daily_limit' })
       await vi.advanceTimersByTimeAsync(30_000)
       await outcome
-      // Waiting won't bring it back before midnight Pacific time, so it doesn't ask again.
-      expect(generateContent).toHaveBeenCalledTimes(1)
+      // Waiting won't bring it back before midnight Pacific time, so it doesn't ask again: once
+      // the main model, once Flash-Lite (its fallback, test/fallback.test.ts).
+      expect(generateContent.mock.calls.map(([request]) => request.model)).toEqual([
+        'gemini-3.8-flash',
+        'gemini-3.5-flash-lite',
+      ])
     } finally {
       vi.useRealTimers()
+      // A Gemini client that knows of no used-up limit, for the tests after this one.
+      vi.resetModules()
     }
   })
 

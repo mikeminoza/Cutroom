@@ -15,24 +15,28 @@ export type DraftEvent =
   | { type: 'part'; done: number; started: number }
   /** The storyboard's scenes so far, in script order, as what changed (lib/stream.ts). */
   | ({ type: 'scenes' } & ListChange<SceneDraft>)
-  /** Saved. With a storyboardError the script is saved but its scenes are not. */
-  | { type: 'done'; project: ProjectFull; storyboardError: string | null }
+  /**
+   * Saved. With a storyboardError the script is saved but its scenes are not. `continuing`: the
+   * scenes ran out of time and go on in the background.
+   */
+  | { type: 'done'; project: ProjectFull; storyboardError: string | null; continuing?: boolean }
   | { type: 'error'; error: string; code?: string }
 
 /**
  * Has Gemini write the project's script live and storyboard it, telling `onEvent` as it goes.
- * Resolves once the script (and, unless storyboardError says otherwise, its scenes) are saved.
+ * Resolves once the script (and, unless storyboardError or `continuing` says otherwise, its scenes)
+ * are saved.
  */
 export async function writeDraft(
   projectId: string,
   notes: string,
   onEvent: (event: DraftEvent) => void = () => {},
-): Promise<{ project: ProjectFull; storyboardError: string | null }> {
-  const { project, storyboardError } = await postForEvents<DraftEvent>(
+): Promise<{ project: ProjectFull; storyboardError: string | null; continuing: boolean }> {
+  const { project, storyboardError, continuing } = await postForEvents<DraftEvent>(
     `/api/projects/${projectId}/ai/draft`,
     { notes },
     onEvent,
     'The connection broke before the script was saved. Reload the page to see how far it got.',
   )
-  return { project, storyboardError }
+  return { project, storyboardError, continuing: continuing ?? false }
 }

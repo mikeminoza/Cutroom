@@ -46,11 +46,19 @@ const RUN: Partial<
 > = {
   draft: async (task) => {
     if (!hasGeminiKey()) badRequest(NO_KEY)
-    const { storyboardError } = await draftProject(projectOf(task), task.input.notes ?? '')
+    const { storyboardError, continuing, storyboard } = await draftProject(
+      projectOf(task),
+      task.input.notes ?? '',
+    )
     // As before: a script without its scenes gets no post details. You finish it on its page.
+    // Scenes that ran out of time go on in a run of their own (queued), from the parts done.
     return {
-      result: { storyboardError },
-      skipRest: storyboardError ? 'Not written, because the scenes are not written yet.' : undefined,
+      result: { storyboardError, ...(storyboard ? { storyboard } : {}) },
+      skipRest: storyboardError
+        ? 'Not written, because the scenes are not written yet.'
+        : continuing
+          ? 'Not written, because the scenes are still being written.'
+          : undefined,
     }
   },
   post: async (task) => {

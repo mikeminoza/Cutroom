@@ -36,7 +36,7 @@ import {
 } from '@cutroom/shared/types'
 import { and, desc, eq, gte, inArray } from 'drizzle-orm'
 import type { DraftBatchDTO, SceneLayerChange } from '@/lib/dto'
-import { type KeptStoryboard, STOPPED_BY_YOU } from '@/lib/tasks'
+import { type KeptStoryboard, STOPPED_BY_YOU, type TaskResult } from '@/lib/tasks'
 import { retentionLessons, searchTermsFor, topTitles } from './analytics'
 import { db, schema } from './db'
 import type { TaskRow } from './db/schema'
@@ -54,7 +54,7 @@ import {
 } from './projects'
 import { getSeries } from './series'
 import { appUrl, getSettings } from './settings'
-import { batchTasks, cancelBatch, keepOnTask, keptByLastFailure, latestBatchId, queueBatch } from './tasks'
+import { batchTasks, cancelBatch, keepOnTask, keptStoryboard, latestBatchId, queueBatch } from './tasks'
 
 type ProjectRow = Awaited<ReturnType<typeof getProjectRow>>
 
@@ -91,33 +91,67 @@ export async function assertDraftable(id: string): Promise<void> {
   await scriptBrief(await getProjectRow(id), '')
 }
 
+/** What a project's storyboard is made from besides its script: the pace, the look and the cast. */
+async function storyboardInput(project: ProjectRow): Promise<StoryboardInput> {
+  const characters = await getCharacters(project.id)
+  return {
+    pace: project.pace,
+    artStyle: project.artStyle,
+    format: project.format,
+    characters: characters.map((c) => ({ name: c.name, description: c.description })),
+  }
+}
+
+/** The settings a storyboard was made with: its kept parts are only used again with the same. */
+function storyboardKey(board: StoryboardInput): string {
+  return createHash('sha256').update(JSON.stringify(board)).digest('hex')
+}
+
+/** How a draft went, once its script is saved. */
+export interface DraftOutcome {
+  /** Why its scenes are not done, or null: they're saved, or going on in the background. */
+  storyboardError: string | null
+  /** The scenes ran out of time: they go on in a run of their own, from the parts done. */
+  continuing?: boolean
+  /** The parts storyboarded before the scenes failed, kept for "Split into scenes" to go on from. */
+  storyboard?: KeptStoryboard
+}
+
 /**
  * Gemini writes the script live and storyboards it as it goes (draftScript): `events` hear the
  * script as it's written and each part of the storyboard as it's done. The script is saved, an
  * empty title takes the script's, and the scenes replace the old ones. When only the storyboard
- * fails, the script is still saved, the old scenes stay, and the reason comes back.
+ * fails, the script is still saved and the old scenes stay. Out of time, the scenes go on in the
+ * background from the parts done (`continuing`); otherwise the reason comes back, with the parts
+ * done kept (`storyboard`, for the draft's task) so splitting again doesn't ask for them again.
  */
 export async function draftProject(
   id: string,
   notes: string,
   events: DraftEvents = {},
-): Promise<{ storyboardError: string | null }> {
+): Promise<DraftOutcome> {
   const project = await getProjectRow(id)
   const brief = await scriptBrief(project, notes)
-  const characters = await getCharacters(id)
-  const draft = await draftScript(
-    brief,
-    {
-      pace: project.pace,
-      artStyle: project.artStyle,
-      format: project.format,
-      characters: characters.map((c) => ({ name: c.name, description: c.description })),
-    },
-    events,
-  )
+  const board = await storyboardInput(project)
+  const draft = await draftScript(brief, board, events)
   await updateProject(id, { script: draft.script, title: project.title.trim() || draft.title })
-  if (draft.scenes) await placeScenes(id, draft.scenes)
-  return { storyboardError: draft.storyboardError }
+  if (draft.scenes) {
+    await placeScenes(id, draft.scenes)
+    return { storyboardError: null }
+  }
+  const storyboard: KeptStoryboard = { key: storyboardKey(board), parts: draft.storyboardDone ?? [] }
+  // The script took most of the request's time: the scenes get a run of their own, with all of a
+  // request's time, asking only for the parts not done.
+  if (draft.storyboardCode === 'timeout') {
+    await queueBatch([{ kind: 'scenes', projectId: id, input: { storyboard } }])
+    return { storyboardError: null, continuing: true }
+  }
+  if (storyboard.parts.length === 0) return { storyboardError: draft.storyboardError }
+  const total = scriptParts(draft.script).length
+  return {
+    storyboardError: `${draft.storyboardError} ${storyboard.parts.length} of ${total} parts are storyboarded and kept, and trying again goes on from there.`,
+    storyboard,
+  }
 }
 
 /**
@@ -196,15 +230,10 @@ export async function storyboardProject(
 ): Promise<boolean> {
   const project = await getProjectRow(id)
   if (!project.script.trim()) badRequest('Write or paste the script first.')
-  const characters = await getCharacters(id)
-  const board: StoryboardInput = {
-    pace: project.pace,
-    artStyle: project.artStyle,
-    format: project.format,
-    characters: characters.map((c) => ({ name: c.name, description: c.description })),
-  }
-  const key = createHash('sha256').update(JSON.stringify(board)).digest('hex')
-  const earlier = from ?? (await keptByLastFailure(id, 'scenes'))?.storyboard
+  const board = await storyboardInput(project)
+  const key = storyboardKey(board)
+  // Parts done by the last split that failed, or by a draft whose scenes failed.
+  const earlier = from ?? (await keptStoryboard(id))
   const kept = new Map(earlier?.key === key ? earlier.parts.map((p) => [p.text, p.scenes]) : [])
   const done: { text: string; scenes: SceneDraft[] }[] = []
   /** Parts kept from before: what's done beyond them is this run's. */
@@ -611,11 +640,16 @@ export async function runAutopilot(): Promise<string | null> {
  * When the storyboard fails, the script is saved, no message is sent, and why comes back (as a
  * draft's does); the scenes can be split from the project's page.
  */
-export async function writeAutopilotDraft(id: string): Promise<{ storyboardError: string | null }> {
-  const { storyboardError } = await draftProject(id, '')
+export async function writeAutopilotDraft(id: string): Promise<TaskResult> {
+  const { storyboardError, continuing, storyboard } = await draftProject(id, '')
+  if (continuing) {
+    const why = 'Gemini ran out of time on the scenes: they go on in the background, from the parts done.'
+    console.warn(`[autopilot] The script is written, but not its scenes yet: ${why}`)
+    return { storyboardError: why }
+  }
   if (storyboardError) {
     console.warn(`[autopilot] The script is written, but not its scenes: ${storyboardError}`)
-    return { storyboardError }
+    return { storyboardError, ...(storyboard ? { storyboard } : {}) }
   }
   // Pictures from the Library are a bonus: the draft is ready without them (an empty Library, or
   // Gemini out of time after a long script).

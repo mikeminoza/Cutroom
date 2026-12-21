@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { inOneChunk } from './one-chunk'
 
 const generateContent = vi.hoisted(() => vi.fn())
 const generateContentStream = vi.hoisted(() => vi.fn())
+/** The live script, streamed as plain text. */
+const scriptStream = vi.fn()
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = { generateContent, generateContentStream }
@@ -13,6 +16,12 @@ beforeEach(() => {
   process.env.GEMINI_API_KEY = 'test-key'
   generateContent.mockReset()
   generateContentStream.mockReset()
+  scriptStream.mockReset()
+  // The script comes from scriptStream. Structured answers (the storyboard), faked in one piece,
+  // come as one chunk: every structured answer is streamed.
+  generateContentStream.mockImplementation((request) =>
+    request.config.responseMimeType ? inOneChunk(generateContent)(request) : scriptStream(request),
+  )
 })
 afterEach(() => {
   delete process.env.GEMINI_API_KEY
@@ -116,7 +125,7 @@ describe('writing a script live', () => {
       release = resolve
     })
     const [p1, p2, p3] = [words('a', 150), words('b', 150), words('c', 100)]
-    generateContentStream.mockImplementationOnce(
+    scriptStream.mockImplementationOnce(
       streamOf(['Why you wake up tired\n\n', `${p1}\n\n`, `${p2}\n\n`, p3], { gate }),
     )
     generateContent.mockImplementation(storyboardPart)
@@ -144,7 +153,7 @@ describe('writing a script live', () => {
     expect(parts.at(-1)).toEqual([2, 2])
     expect(draft.storyboardError).toBeNull()
     // The script is plain text with its own length limit, not JSON.
-    const request = generateContentStream.mock.calls[0][0]
+    const request = scriptStream.mock.calls[0][0]
     expect(request.config.responseMimeType).toBeUndefined()
     expect(request.config.maxOutputTokens).toBeGreaterThan(0)
   })
@@ -153,7 +162,7 @@ describe('writing a script live', () => {
     vi.useFakeTimers()
     const { draftScript } = await import('../src/ai')
     const [p1, p2] = [words('a', 200), words('b', 200)]
-    generateContentStream
+    scriptStream
       .mockImplementationOnce(streamOf(['Title\n\n', `${p1}\n\n`, `${p2}\n\n`, 'never sent'], { breakAt: 3 }))
       .mockImplementationOnce(streamOf(['Title\n\n', `${p1}\n\n`, p2]))
     generateContent.mockImplementation(storyboardPart)
@@ -169,25 +178,45 @@ describe('writing a script live', () => {
   it('keeps the script when storyboarding fails, and says why', async () => {
     const { draftScript } = await import('../src/ai')
     const p1 = words('a', 50)
-    generateContentStream.mockImplementationOnce(streamOf(['Title\n\n', p1]))
+    scriptStream.mockImplementationOnce(streamOf(['Title\n\n', p1]))
     generateContent.mockRejectedValue(Object.assign(new Error('{"error":{"code":400}}'), { status: 400 }))
     const draft = await draftScript(brief, board, {})
     expect(draft).toMatchObject({ title: 'Title', script: p1, scenes: null })
     expect(draft.storyboardError).toMatch(/Gemini request failed/)
   })
 
+  it('hands back the parts storyboarded when one fails, to go on from, and why it failed', async () => {
+    const { draftScript } = await import('../src/ai')
+    const [p1, p2, p3] = [words('a', 200), words('b', 200), words('c', 200)]
+    scriptStream.mockImplementationOnce(streamOf(['Title\n\n', `${p1}\n\n`, `${p2}\n\n`, p3]))
+    // The second part fails once the others are under way; they finish all the same.
+    generateContent.mockImplementation(async (request: { contents: string }) => {
+      if (!String(request.contents).includes('b0.')) return storyboardPart(request)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      throw Object.assign(new Error('{"error":{"code":400}}'), { status: 400 })
+    })
+    const draft = await draftScript(brief, board, {})
+    expect(draft).toMatchObject({ title: 'Title', scenes: null, storyboardCode: 'failed' })
+    expect(draft.storyboardError).toMatch(/Gemini request failed/)
+    expect(draft.storyboardDone?.map((part) => part.text)).toEqual([p1, p3])
+    expect(draft.storyboardDone?.map((part) => part.scenes.map((scene) => scene.narration))).toEqual([
+      [p1],
+      [p3],
+    ])
+  })
+
   it('asks again when the script runs past its length limit', async () => {
     vi.useFakeTimers()
     const { draftScript } = await import('../src/ai')
     const p1 = words('a', 50)
-    generateContentStream
+    scriptStream
       .mockImplementationOnce(streamOf(['Title\n\n', `${p1} ${p1}`], { finish: 'MAX_TOKENS' }))
       .mockImplementationOnce(streamOf(['Title\n\n', p1]))
     generateContent.mockImplementation(storyboardPart)
     const drafting = draftScript(brief, board, {})
     await vi.advanceTimersByTimeAsync(5000)
     expect((await drafting).script).toBe(p1)
-    expect(generateContentStream).toHaveBeenCalledTimes(2)
+    expect(scriptStream).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -213,7 +242,7 @@ describe('timing each AI call', () => {
     })
     expect(info).toHaveBeenCalledWith(
       expect.stringMatching(
-        /^AI ideas \(gemini-3\.8-flash\): \d+\.\d s, 1 try, 120 thinking \+ 80 written tokens$/,
+        /^AI ideas \(gemini-3\.8-flash\): \d+\.\d s, 1 try, first words after \d+\.\d s, 120 thinking \+ 80 written tokens$/,
       ),
     )
   })

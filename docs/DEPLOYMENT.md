@@ -87,7 +87,7 @@ How to get each value is in [ENVIRONMENT.md](ENVIRONMENT.md). After adding a var
 | `BLOB_READ_WRITE_TOKEN` | added by Blob | ✓ | Same value in both |
 | `GEMINI_API_KEY` | ✓ | ✓ | |
 | `GEMINI_MODEL` | optional | optional | Defaults to `gemini-3.8-flash` |
-| `GEMINI_LITE_MODEL` | optional | optional | Defaults to `gemini-3.5-flash-lite`, for the simple jobs and subtitles |
+| `GEMINI_LITE_MODEL` | optional | optional | Defaults to `gemini-3.5-flash-lite`, for the simple jobs and subtitles, and for everything once `GEMINI_MODEL`'s daily limit runs out |
 | `GEMINI_TTS_MODEL` | | optional | Defaults to `gemini-3.8-flash-tts` |
 | `GEMINI_IMAGE_MODEL`, `GEMINI_IMAGE_SIZE` | optional | | |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | ✓ | ✓ | |
